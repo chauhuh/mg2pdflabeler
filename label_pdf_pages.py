@@ -102,7 +102,7 @@ def label_pdf(pdf_path, inplace=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Label PDF pages with sheet numbers found in the bottom-right corner.")
-    parser.add_argument("pdf_path", nargs="?", default="US Master Construction Set_05-28-2026.pdf",
+    parser.add_argument("pdf_path", nargs="?", default="Default_SET.pdf",
                         help="Path to the PDF file")
     parser.add_argument("--inplace", action="store_true",
                         help="Save the labeled PDF over the original file and keep a .bak backup.")
