@@ -1,6 +1,7 @@
 # Ignore drawing files and backups
 *.pdf
 *.bak
+*.zip
 
 # Ignore python cache
 __pycache__/
