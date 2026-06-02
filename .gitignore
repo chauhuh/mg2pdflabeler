@@ -1,0 +1,12 @@
+# Ignore drawing files and backups
+*.pdf
+*.bak
+
+# Ignore python cache
+__pycache__/
+*.pyc
+
+# Ignore PyInstaller build artifacts
+build/
+dist/
+*.spec
