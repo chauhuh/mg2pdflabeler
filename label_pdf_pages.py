@@ -51,6 +51,7 @@ def label_pdf(pdf_path, inplace=False, local_links=False):
     writer = pypdf.PdfWriter()
     success_count = 0
     sheet_to_page = {}
+    cached_text_blocks = {}
     
     print("\nDetecting sheet numbers for each page...")
     for idx in range(total_pages):
@@ -96,6 +97,15 @@ def label_pdf(pdf_path, inplace=False, local_links=False):
             writer.set_page_label(idx, idx, prefix=f"Page {idx + 1}")
             print(f"  Page {idx + 1:03d} -> WARNING: Detection failed, using fallback label 'Page {idx + 1}'")
             
+        if local_links:
+            # Pre-filter and cache only text blocks containing sheet numbers
+            sheet_blocks = []
+            for x, y, text in found_blocks:
+                sheets = extract_sheets_from_text(text)
+                if sheets:
+                    sheet_blocks.append((x, y, sheets))
+            cached_text_blocks[idx] = sheet_blocks
+            
     # Link conversion pass
     if local_links:
         print("\nConverting online Autodesk/Forma links to local page links...")
@@ -104,86 +114,94 @@ def label_pdf(pdf_path, inplace=False, local_links=False):
         for idx in range(total_pages):
             page = writer_pages[idx]
             
-            # Extract text from this page (using reader page representation)
-            text_blocks = []
-            def visitor(text, cm, tm, font_dict, font_size):
-                t = text.strip()
-                if t:
-                    text_blocks.append((tm[4], tm[5], t))
-            reader.pages[idx].extract_text(visitor_text=visitor)
-            
+            # Check if page has any link annotations first to skip scanning if none
+            has_links = False
             if "/Annots" in page:
                 annots = page["/Annots"]
                 if hasattr(annots, "get_object"):
                     annots_obj = annots.get_object()
                 else:
                     annots_obj = annots
-                    
                 for annot in annots_obj:
                     annot_obj = annot.get_object()
-                    if annot_obj.get("/Subtype") != "/Link":
-                        continue
-                        
-                    action = annot_obj.get("/A")
-                    if not action:
-                        continue
-                        
-                    action_obj = action.get_object()
-                    if action_obj.get("/S") != "/URI":
-                        continue
-                        
-                    uri = action_obj.get("/URI")
-                    if not uri or "acc.autodesk.com" not in uri:
-                        continue
-                        
-                    rect = annot_obj.get("/Rect")
-                    x1, y1, x2, y2 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+                    if annot_obj.get("/Subtype") == "/Link":
+                        has_links = True
+                        break
+            
+            if not has_links:
+                continue
+                
+            sheet_blocks = cached_text_blocks.get(idx, [])
+            if not sheet_blocks:
+                continue
+                
+            annots = page["/Annots"]
+            if hasattr(annots, "get_object"):
+                annots_obj = annots.get_object()
+            else:
+                annots_obj = annots
+                
+            for annot in annots_obj:
+                annot_obj = annot.get_object()
+                if annot_obj.get("/Subtype") != "/Link":
+                    continue
                     
-                    # Match to the closest sheet number on the page
-                    best_sheet = None
-                    min_dist = float('inf')
-                    for tx, ty, txt in text_blocks:
-                        sheets = extract_sheets_from_text(txt)
-                        if not sheets:
-                            continue
+                action = annot_obj.get("/A")
+                if not action:
+                    continue
+                    
+                action_obj = action.get_object()
+                if action_obj.get("/S") != "/URI":
+                    continue
+                    
+                uri = action_obj.get("/URI")
+                if not uri or "acc.autodesk.com" not in uri:
+                    continue
+                    
+                rect = annot_obj.get("/Rect")
+                x1, y1, x2, y2 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+                
+                # Match to the closest sheet number on the page using pre-filtered cache
+                best_sheet = None
+                min_dist = float('inf')
+                for tx, ty, sheets in sheet_blocks:
+                    h_dist = 0
+                    if tx < x1:
+                        h_dist = x1 - tx
+                    elif tx > x2:
+                        h_dist = tx - x2
                         
-                        h_dist = 0
-                        if tx < x1:
-                            h_dist = x1 - tx
-                        elif tx > x2:
-                            h_dist = tx - x2
+                    v_dist = 0
+                    if ty < y1:
+                        v_dist = y1 - ty
+                    elif ty > y2:
+                        v_dist = ty - y2
+                        
+                    if v_dist < 35 and h_dist < 80:
+                        dist = (h_dist**2 + v_dist**2)**0.5
+                        if dist < min_dist:
+                            min_dist = dist
+                            best_sheet = sheets[-1]
                             
-                        v_dist = 0
-                        if ty < y1:
-                            v_dist = y1 - ty
-                        elif ty > y2:
-                            v_dist = ty - y2
-                            
-                        if v_dist < 35 and h_dist < 80:
-                            dist = (h_dist**2 + v_dist**2)**0.5
-                            if dist < min_dist:
-                                min_dist = dist
-                                best_sheet = sheets[-1]
-                                
-                    if best_sheet and best_sheet in sheet_to_page:
-                        target_page_idx = sheet_to_page[best_sheet]
-                        target_page = writer_pages[target_page_idx]
-                        target_page_ref = target_page.indirect_reference
+                if best_sheet and best_sheet in sheet_to_page:
+                    target_page_idx = sheet_to_page[best_sheet]
+                    target_page = writer_pages[target_page_idx]
+                    target_page_ref = target_page.indirect_reference
+                    
+                    from pypdf.generic import NameObject, ArrayObject
+                    
+                    # Convert to GoTo action
+                    action_obj[NameObject("/S")] = NameObject("/GoTo")
+                    if NameObject("/URI") in action_obj:
+                        del action_obj[NameObject("/URI")]
+                    if NameObject("/IsMap") in action_obj:
+                        del action_obj[NameObject("/IsMap")]
                         
-                        from pypdf.generic import NameObject, ArrayObject
-                        
-                        # Convert to GoTo action
-                        action_obj[NameObject("/S")] = NameObject("/GoTo")
-                        if NameObject("/URI") in action_obj:
-                            del action_obj[NameObject("/URI")]
-                        if NameObject("/IsMap") in action_obj:
-                            del action_obj[NameObject("/IsMap")]
-                            
-                        dest_array = ArrayObject([target_page_ref, NameObject("/Fit")])
-                        action_obj[NameObject("/D")] = dest_array
-                        
-                        converted_count += 1
-                        print(f"  Page {idx + 1:03d}: Converted link to local Sheet {best_sheet} (Page {target_page_idx + 1})")
+                    dest_array = ArrayObject([target_page_ref, NameObject("/Fit")])
+                    action_obj[NameObject("/D")] = dest_array
+                    
+                    converted_count += 1
+                    print(f"  Page {idx + 1:03d}: Converted link to local Sheet {best_sheet} (Page {target_page_idx + 1})")
         print(f"Successfully converted {converted_count} links to local pages.")
 
     # Determine output path
