@@ -90,7 +90,16 @@ class LabelerApp:
             variable=self.inplace_var,
             style="TCheckbutton"
         )
-        self.inplace_check.grid(row=1, column=0, columnspan=3, sticky="w", pady=(10, 5))
+        self.inplace_check.grid(row=1, column=0, columnspan=3, sticky="w", pady=(10, 2))
+
+        self.local_links_var = tk.BooleanVar(value=False)
+        self.local_links_check = ttk.Checkbutton(
+            content_frame,
+            text="Convert Autodesk/Forma links to local sheet links",
+            variable=self.local_links_var,
+            style="TCheckbutton"
+        )
+        self.local_links_check.grid(row=2, column=0, columnspan=3, sticky="w", pady=(2, 5))
 
         # 3. Action Section
         self.action_frame = tk.Frame(self.root, bg=self.bg_color, padx=20, pady=5)
@@ -199,11 +208,20 @@ class LabelerApp:
         self.log_text.config(state=tk.DISABLED)
         
         # Launch parsing thread
-        thread = threading.Thread(target=self._process_pdf_thread, args=(pdf_path, self.inplace_var.get()))
+        thread = threading.Thread(target=self._process_pdf_thread, args=(pdf_path, self.inplace_var.get(), self.local_links_var.get()))
         thread.daemon = True
         thread.start()
 
-    def _process_pdf_thread(self, pdf_path, inplace):
+    def _extract_sheets_from_text(self, text):
+        words = re.split(r'[\s/:\(\),]+', text)
+        sheets = []
+        for w in words:
+            w_clean = w.strip('.-')
+            if SHEET_PATTERN.match(w_clean):
+                sheets.append(w_clean)
+        return sheets
+
+    def _process_pdf_thread(self, pdf_path, inplace, local_links):
         try:
             self._update_status("Opening PDF...")
             self._log(f"Opening PDF: {pdf_path}")
@@ -214,6 +232,7 @@ class LabelerApp:
             
             writer = pypdf.PdfWriter()
             success_count = 0
+            sheet_to_page = {}
             
             for idx in range(total_pages):
                 page = reader.pages[idx]
@@ -238,8 +257,9 @@ class LabelerApp:
                     if x > width * 0.80 and y < height * 0.18:
                         lines = [line.strip() for line in text.split('\n') if line.strip()]
                         for line in lines:
-                            if SHEET_PATTERN.match(line):
-                                candidates.append((y, line))
+                            sheets = self._extract_sheets_from_text(line)
+                            for s in sheets:
+                                candidates.append((y, s))
                 
                 # Copy page to writer
                 writer.add_page(page)
@@ -252,6 +272,7 @@ class LabelerApp:
                     success_count += 1
                     writer.set_page_label(idx, idx, prefix=sheet_num)
                     self._log(f"  Page {idx + 1:03d}: Detected -> {sheet_num}")
+                    sheet_to_page[sheet_num] = idx
                 else:
                     writer.set_page_label(idx, idx, prefix=f"Page {idx + 1}")
                     self._log(f"  Page {idx + 1:03d}: WARNING -> No sheet number found, using fallback Page {idx+1}")
@@ -261,6 +282,96 @@ class LabelerApp:
                 self._update_progress(progress)
                 self._update_status(f"Processing page {idx + 1} of {total_pages}...")
                 
+            # Link conversion pass
+            if local_links:
+                self._update_status("Converting links...")
+                self._log("\nConverting online Autodesk/Forma links to local page links...")
+                converted_count = 0
+                writer_pages = writer.pages
+                for idx in range(total_pages):
+                    page = writer_pages[idx]
+                    
+                    # Extract text from this page
+                    text_blocks = []
+                    def visitor(text, cm, tm, font_dict, font_size):
+                        t = text.strip()
+                        if t:
+                            text_blocks.append((tm[4], tm[5], t))
+                    reader.pages[idx].extract_text(visitor_text=visitor)
+                    
+                    if "/Annots" in page:
+                        annots = page["/Annots"]
+                        if hasattr(annots, "get_object"):
+                            annots_obj = annots.get_object()
+                        else:
+                            annots_obj = annots
+                            
+                        for annot in annots_obj:
+                            annot_obj = annot.get_object()
+                            if annot_obj.get("/Subtype") != "/Link":
+                                continue
+                                
+                            action = annot_obj.get("/A")
+                            if not action:
+                                continue
+                                
+                            action_obj = action.get_object()
+                            if action_obj.get("/S") != "/URI":
+                                continue
+                                
+                            uri = action_obj.get("/URI")
+                            if not uri or "acc.autodesk.com" not in uri:
+                                continue
+                                
+                            rect = annot_obj.get("/Rect")
+                            x1, y1, x2, y2 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+                            
+                            # Match to the closest sheet number on the page
+                            best_sheet = None
+                            min_dist = float('inf')
+                            for tx, ty, txt in text_blocks:
+                                sheets = self._extract_sheets_from_text(txt)
+                                if not sheets:
+                                    continue
+                                
+                                h_dist = 0
+                                if tx < x1:
+                                    h_dist = x1 - tx
+                                elif tx > x2:
+                                    h_dist = tx - x2
+                                    
+                                v_dist = 0
+                                if ty < y1:
+                                    v_dist = y1 - ty
+                                elif ty > y2:
+                                    v_dist = ty - y2
+                                    
+                                if v_dist < 35 and h_dist < 80:
+                                    dist = (h_dist**2 + v_dist**2)**0.5
+                                    if dist < min_dist:
+                                        min_dist = dist
+                                        best_sheet = sheets[-1]
+                                        
+                            if best_sheet and best_sheet in sheet_to_page:
+                                target_page_idx = sheet_to_page[best_sheet]
+                                target_page = writer_pages[target_page_idx]
+                                target_page_ref = target_page.indirect_reference
+                                
+                                from pypdf.generic import NameObject, ArrayObject
+                                
+                                action_obj[NameObject("/S")] = NameObject("/GoTo")
+                                if NameObject("/URI") in action_obj:
+                                    del action_obj[NameObject("/URI")]
+                                if NameObject("/IsMap") in action_obj:
+                                    del action_obj[NameObject("/IsMap")]
+                                    
+                                dest_array = ArrayObject([target_page_ref, NameObject("/Fit")])
+                                action_obj[NameObject("/D")] = dest_array
+                                
+                                converted_count += 1
+                                self._log(f"  Page {idx + 1:03d}: Converted link to local Sheet {best_sheet} (Page {target_page_idx + 1})")
+                self._log(f"Successfully converted {converted_count} links to local pages.\n")
+
             self._update_status("Saving document...")
             
             if inplace:
